@@ -19,10 +19,9 @@ import GObject from 'gi://GObject';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
-import NM from 'gi://NM';
 
 import {
-  ExtensionMetadata,
+  type ExtensionMetadata,
   gettext as _,
 } from 'resource:///org/gnome/shell/extensions/extension.js';
 
@@ -40,9 +39,6 @@ export const NetMonitor = GObject.registerClass(
     private menuNetUpTotal: St.Label;
     private menuNetDownTotal: St.Label;
     private usageUnit;
-    private nmClient?: NM.Client;
-    private connectivity?: NM.ConnectivityState;
-    private connectivitySig = 0;
 
     constructor(metadata: ExtensionMetadata, gsettings: Gio.Settings) {
       super('Net Monitor', metadata, gsettings);
@@ -106,53 +102,6 @@ export const NetMonitor = GObject.registerClass(
       this.buildMenu();
       this.addMenuButtons();
       this.updateColor();
-
-      NM.Client.new_async(null, (obj, result) => {
-        if (!obj) {
-          console.error('[TopHat] obj is null');
-          return;
-        }
-        const client = NM.Client.new_finish(result);
-        if (!client) {
-          console.error('[TopHat] client is null');
-          return;
-        }
-        client.check_connectivity_async(null, (client, result) => {
-          this.updateConnectivity(client, result);
-        });
-        this.connectivitySig = client.connect('notify::connectivity', () => {
-          client.check_connectivity_async(null, (client, result) => {
-            this.updateConnectivity(client, result);
-          });
-        });
-        this.nmClient = client;
-      });
-    }
-
-    private updateConnectivity(
-      client: NM.Client | null,
-      result: Gio.AsyncResult
-    ) {
-      if (!client) {
-        return;
-      }
-      this.connectivity = client.check_connectivity_finish(result);
-      if (this.connectivity === NM.ConnectivityState.NONE) {
-        this.valueNetUp.add_style_class_name('tophat-panel-inactive');
-        this.valueNetDown.add_style_class_name('tophat-panel-inactive');
-        this.menuNetDown.text = '--';
-        this.menuNetUp.text = '--';
-        this.valueNetDown.text = '--';
-        this.valueNetUp.text = '--';
-      } else {
-        this.valueNetDown.remove_style_class_name('tophat-panel-inactive');
-        this.valueNetUp.remove_style_class_name('tophat-panel-inactive');
-        const s = bytesToHumanString(0, this.usageUnit) + '/s';
-        this.menuNetDown.text = s;
-        this.menuNetUp.text = s;
-        this.valueNetDown.text = s;
-        this.valueNetUp.text = s;
-      }
     }
 
     private buildMenu() {
@@ -212,9 +161,6 @@ export const NetMonitor = GObject.registerClass(
 
       let id = vitals.connect('notify::net-sent', () => {
         // console.log(`net-sent: ${vitals.net_sent}`);
-        if (this.connectivity === NM.ConnectivityState.NONE) {
-          return;
-        }
         const s = bytesToHumanString(vitals.net_sent, this.usageUnit) + '/s';
         this.valueNetUp.text = s;
         this.menuNetUp.text = s;
@@ -223,9 +169,6 @@ export const NetMonitor = GObject.registerClass(
 
       id = vitals.connect('notify::net-recv', () => {
         // console.log(`net-recv: ${vitals.net_recv}`);
-        if (this.connectivity === NM.ConnectivityState.NONE) {
-          return;
-        }
         const s = bytesToHumanString(vitals.net_recv, this.usageUnit) + '/s';
         this.valueNetDown.text = s;
         this.menuNetDown.text = s;
@@ -280,11 +223,6 @@ export const NetMonitor = GObject.registerClass(
 
     public override destroy() {
       // console.log('NetMonitor.destroy()');
-      if (this.connectivitySig > 0) {
-        this.nmClient?.disconnect(this.connectivitySig);
-        this.connectivitySig = 0;
-      }
-      this.nmClient = undefined;
       super.destroy();
     }
   }

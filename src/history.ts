@@ -21,7 +21,7 @@ import St from 'gi://St';
 
 import { gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import { IActivity, IHistory, MaxHistoryLen } from './vitals.js';
+import { type IActivity, type IHistory, MaxHistoryLen } from './vitals.js';
 
 export enum HistoryStyle {
   SINGLE,

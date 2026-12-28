@@ -21,7 +21,7 @@ import Gio from 'gi://Gio';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { File } from './file.js';
+import { sysctlReadSync } from './helpers.js';
 import { Vitals, CpuModel } from './vitals.js';
 import { TopHatContainer } from './container.js';
 import { CpuMonitor } from './cpu.js';
@@ -46,8 +46,7 @@ export default class TopHat extends Extension {
 
   public enable() {
     this.gsettings = this.getSettings();
-    const f = new File('/proc/cpuinfo');
-    const cpuModel = this.parseCpuOverview(f.readSync());
+    const cpuModel = this.parseCpuOverview();
     this.vitals = new Vitals(cpuModel, this.gsettings);
     this.vitals.start();
     this.addToPanel();
@@ -69,101 +68,35 @@ export default class TopHat extends Extension {
     this.vitals = undefined;
   }
 
-  private parseCpuOverview(cpuinfo: string): CpuModel {
-    const cpus = new Set<number>();
+  private parseCpuOverview(): CpuModel {
+    const tempCandidates = [
+      'dev.cpu.0.temperature',
+      'dev.amdtemp.0.core0.sensor0',
+      'hw.acpi.thermal.tz0.temperature',
+    ];
+    const info = sysctlReadSync([
+      'hw.model',
+      'hw.ncpu',
+      'kern.smp.packages',
+      ...tempCandidates,
+    ]);
+
+    const model = info.get('hw.model') || 'Unknown';
+    const cores = Math.max(1, parseInt(info.get('hw.ncpu') || '1') || 1);
+    const sockets = Math.max(
+      1,
+      parseInt(info.get('kern.smp.packages') || '1') || 1
+    );
+
     const tempMonitors = new Map<number, string>();
-
-    // Count the number of physical CPUs
-    const blocks = cpuinfo.split('\n\n');
-    for (const block of blocks) {
-      const m = block.match(/physical id\s*:\s*(\d+)/);
-      if (m) {
-        const id = parseInt(m[1]);
-        cpus.add(id);
-      }
-    }
-    const cores = blocks.length;
-
-    // Find the temperature sensor for each CPU
-    const base = '/sys/class/hwmon/';
-    const hwmon = new File(base);
-    hwmon.listSync().forEach((filename) => {
-      // TODO: Add unit tests for each known temperature sensor configuration
-      const name = new File(`${base}${filename}/name`).readSync();
-      if (name === 'coretemp') {
-        // Intel CPUs
-        let f = new File(`${base}${filename}/temp1_label`);
-        if (!f.exists()) {
-          // To support Intel Core systems pre-Sandybridge
-          f = new File(`${base}${filename}/temp2_label`);
-        }
-        if (!f.exists()) {
-          console.error(`[TopHat] Found coretemp but no sensor labels`);
-          return;
-        }
-        const prefix = f.readSync();
-
-        // const prefix = new File(`${base}${filename}/temp1_label`)
-        let id = 0;
-        if (prefix) {
-          const m = prefix.match(/Package id\s*(\d+)/);
-          if (m) {
-            id = parseInt(m[1]);
-          }
-        }
-        let inputPath = `${base}${filename}/temp1_input`;
-        if (new File(inputPath).exists()) {
-          tempMonitors.set(id, inputPath);
-        } else {
-          // To support Intel Core systems pre-Sandybridge
-          inputPath = `${base}${filename}/temp2_input`;
-          if (new File(inputPath).exists()) {
-            tempMonitors.set(id, inputPath);
-          } else {
-            console.error(`[TopHat] Found coretemp but no sensor inputs`);
-            return;
-          }
-        }
-      } else if (name === 'k10temp') {
-        // AMD CPUs
-        // temp2 is Tdie, temp1 is Tctl
-        let inputPath = `${base}${filename}/temp2_input`;
-        if (!new File(inputPath).exists()) {
-          inputPath = `${base}${filename}/temp1_input`;
-          if (!new File(inputPath).exists()) {
-            console.error(`[TopHat] Found k10temp but no sensor inputs`);
-            return;
-          }
-        }
-        tempMonitors.set(0, inputPath);
-      } else if (name === 'zenpower') {
-        // AMD CPUs w/ alternate kernel driver
-        // temp1 is Tdie, temp2 is Tctl
-        let inputPath = `${base}${filename}/temp1_input`;
-        if (!new File(inputPath).exists()) {
-          inputPath = `${base}${filename}/temp2_input`;
-          if (!new File(inputPath).exists()) {
-            console.error(`[TopHat] Found zenpower but no sensor inputs`);
-            return;
-          }
-        }
-        tempMonitors.set(0, inputPath);
-      }
-    });
-
-    // Get the model name
-    const lines = cpuinfo.split('\n');
-    const modelRE = /^model name\s*:\s*(.*)$/;
-    let model = '';
-    for (const line of lines) {
-      const m = !model && line.match(modelRE);
-      if (m) {
-        model = m[1];
+    for (const key of tempCandidates) {
+      if (info.has(key)) {
+        tempMonitors.set(0, key);
         break;
       }
     }
 
-    return new CpuModel(model, cores, cpus.size, tempMonitors);
+    return new CpuModel(model, cores, sockets, tempMonitors);
   }
 
   private addToPanel() {

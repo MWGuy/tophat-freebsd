@@ -19,7 +19,6 @@ import Adw from 'gi://Adw';
 import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
 import Gtk from 'gi://Gtk';
-import NM from 'gi://NM';
 
 import {
   ExtensionPreferences,
@@ -28,7 +27,7 @@ import {
 // @ts-expect-error "Module exists"
 import * as Config from 'resource:///org/gnome/Shell/Extensions/js/misc/config.js';
 
-import { readFileSystems } from './helpers.js';
+import { readFileSystems, readNetDevices } from './helpers.js';
 
 const GnomeMajorVer = parseInt(Config.PACKAGE_VERSION.split('.')[0]);
 
@@ -302,32 +301,31 @@ export default class TopHatPrefs extends ExtensionPreferences {
     // Select network device
     const netDevChoices = new Gtk.StringList();
     netDevChoices.append(_('Automatic'));
-    NM.Client.new_async(null, (obj, result) => {
-      if (!obj) {
-        console.error('[TopHat] obj is null');
-        return;
-      }
-      const client = NM.Client.new_finish(result);
-      if (!client) {
-        console.error('[TopHat] client is null');
-        return;
-      }
-      const devices = client.get_devices();
-      for (const d of devices) {
-        const iface = d.get_iface();
-        const dt = d.get_device_type();
-        if (dt !== NM.DeviceType.LOOPBACK) {
+    readNetDevices()
+      .then((devices) => {
+        for (const iface of devices) {
           netDevChoices.append(iface);
         }
-      }
-      this.addComboRow(
-        _('Network device'),
-        netDevChoices,
-        'network-device',
-        group,
-        false
-      );
-    });
+        this.addComboRow(
+          _('Network device'),
+          netDevChoices,
+          'network-device',
+          group,
+          false
+        );
+      })
+      .catch((err) => {
+        console.error(
+          `[TopHat] Error loading network devices for preferences: ${err}`
+        );
+        this.addComboRow(
+          _('Network device'),
+          netDevChoices,
+          'network-device',
+          group,
+          false
+        );
+      });
 
     // Bits or bytes?
     const choices = new Gtk.StringList();

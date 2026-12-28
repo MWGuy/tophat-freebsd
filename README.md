@@ -20,24 +20,14 @@ page](https://extensions.gnome.org/extension/5219/tophat/).
 
 - GNOME 45 or newer (older releases of TopHat are available for GNOME 3.32 -
   44 in the legacy branch at https://github.com/fflewddur/tophat/tree/legacy)
-- A modestly recent release of the Linux kernel (anything >= 5.0 should work)
-- NetworkManager (to monitor network devices)
+- FreeBSD with standard base utilities (`sysctl`, `swapinfo`, `netstat`,
+  `iostat`, `ps`, and `df` with `libxo` JSON support)
+- Optional: `coretemp` (Intel) or `amdtemp` (AMD) kernel module loaded for
+  per-CPU temperature readings
 
 ### Compatibility
 
-The latest release of TopHat has been tested on the following systems:
-
-- Arch Linux
-- Debian Trixie
-- Fedora 42
-- Red Hat Enterprise Linux 10
-- Ubuntu 24.04 LTS
-- Ubuntu 25.04
-
-Even if your system is not in this list, as long as it meets the
-requirements mentioned above, you should be able to run TopHat. If not, please
-file a bug report on [the issue
-tracker](https://github.com/fflewddur/tophat/issues).
+This fork targets FreeBSD only. Linux support has been removed.
 
 ### Manual installation
 

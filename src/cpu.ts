@@ -21,7 +21,7 @@ import GObject from 'gi://GObject';
 import St from 'gi://St';
 
 import {
-  ExtensionMetadata,
+  type ExtensionMetadata,
   gettext as _,
   ngettext,
 } from 'resource:///org/gnome/shell/extensions/extension.js';

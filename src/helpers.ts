@@ -17,6 +17,8 @@
 
 import Gio from 'gi://Gio';
 
+const decoder = new TextDecoder('utf-8');
+
 export enum DisplayType {
   Chart,
   Numeric,
@@ -30,14 +32,157 @@ const TEN_GB_IN_B = 10000000000;
 const ONE_TB_IN_B = 1000000000000;
 const TEN_TB_IN_B = 10000000000000;
 
-const RE_DF_IS_DISK = /^\s*\/dev\/(\S+)(.*)$/;
-const RE_DF_DISK_USAGE = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+%)\s+(.*)$/;
+const RE_SYSCTL_LINE = /^([^:\s]+):\s*(.*)$/;
+const RE_IGNORED_NET_IFACE = /^(lo|bridge|pflog|pfsync)\d*$/;
 
 export function GBytesToHumanString(gb: number): string {
   return bytesToHumanString(gb * ONE_GB_IN_B);
 }
 
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
+
+export function execCommand(argv: string[]): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    try {
+      const proc = Gio.Subprocess.new(
+        argv,
+        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+      );
+      proc
+        .communicate_utf8_async(null, null)
+        .then(([stdout]) => {
+          if (stdout) {
+            resolve((stdout as unknown as string).trim());
+          } else {
+            resolve('');
+          }
+        })
+        .catch((e: unknown) => {
+          reject(`Could not run ${argv.join(' ')}: ${e}`);
+        });
+    } catch (e: unknown) {
+      reject(`Could not run ${argv.join(' ')}: ${e}`);
+    }
+  });
+}
+
+export function execCommandSync(argv: string[], reportErrs = true): string {
+  try {
+    const proc = Gio.Subprocess.new(
+      argv,
+      Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+    );
+    const [, stdoutBytes] = proc.communicate(null, null);
+    if (!stdoutBytes) {
+      return '';
+    }
+    const bytes = stdoutBytes.get_data();
+    if (!bytes) {
+      return '';
+    }
+    return decoder.decode(bytes).trim();
+  } catch (e: unknown) {
+    if (reportErrs) {
+      console.error(`[TopHat] Could not run ${argv.join(' ')}: ${e}`);
+    }
+    return '';
+  }
+}
+
+export function parseSysctlOutput(output: string): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!output) {
+    return result;
+  }
+  const lines = output.split('\n');
+  for (const line of lines) {
+    const m = line.match(RE_SYSCTL_LINE);
+    if (m) {
+      result.set(m[1], m[2].trim());
+    }
+  }
+  return result;
+}
+
+export async function sysctlRead(keys: string[]): Promise<Map<string, string>> {
+  if (keys.length === 0) {
+    return new Map<string, string>();
+  }
+  const output = await execCommand(['sysctl', '-i', ...keys]);
+  return parseSysctlOutput(output);
+}
+
+export function sysctlReadSync(
+  keys: string[],
+  reportErrs = false
+): Map<string, string> {
+  if (keys.length === 0) {
+    return new Map<string, string>();
+  }
+  const output = execCommandSync(['sysctl', '-i', ...keys], reportErrs);
+  return parseSysctlOutput(output);
+}
+
+export interface NetInterfaceStats {
+  name: string;
+  bytesRecv: number;
+  bytesSent: number;
+}
+
+export function isIgnoredNetInterface(name: string): boolean {
+  return RE_IGNORED_NET_IFACE.test(name);
+}
+
+export function parseNetstatJson(output: string): NetInterfaceStats[] {
+  const interfaces = new Array<NetInterfaceStats>();
+  if (!output) {
+    return interfaces;
+  }
+  const parsed = JSON.parse(output) as {
+    statistics?: {
+      interface?: Array<{
+        name?: string;
+        network?: string;
+        'received-bytes'?: number;
+        'sent-bytes'?: number;
+      }>;
+    };
+  };
+  const entries = parsed?.statistics?.interface;
+  if (!Array.isArray(entries)) {
+    return interfaces;
+  }
+  for (const entry of entries) {
+    if (
+      typeof entry.name === 'string' &&
+      typeof entry.network === 'string' &&
+      entry.network.startsWith('<Link#')
+    ) {
+      interfaces.push({
+        name: entry.name,
+        bytesRecv: Number(entry['received-bytes'] ?? 0),
+        bytesSent: Number(entry['sent-bytes'] ?? 0),
+      });
+    }
+  }
+  return interfaces;
+}
+
+export async function readNetInterfaces(): Promise<NetInterfaceStats[]> {
+  const output = await execCommand(['netstat', '-ibn', '--libxo', 'json']);
+  return parseNetstatJson(output);
+}
+
+export async function readNetDevices(): Promise<string[]> {
+  const interfaces = await readNetInterfaces();
+  const seen = new Set<string>();
+  for (const iface of interfaces) {
+    if (!isIgnoredNetInterface(iface.name)) {
+      seen.add(iface.name);
+    }
+  }
+  return Array.from(seen);
+}
 
 /**
  * Convert a number of bytes to a more logical human-readable string (e.g., 1024 -> 1 K).
@@ -127,56 +272,69 @@ export class FSUsage {
   }
 
   public usage() {
+    if (this.cap <= 0) {
+      return 0;
+    }
     return Math.round((this.used / this.cap) * 100);
   }
 }
 
-export async function readFileSystems(): Promise<FSUsage[]> {
-  return new Promise<FSUsage[]>((resolve, reject) => {
-    const fileSystems = new Map<string, FSUsage>();
-    try {
-      const proc = Gio.Subprocess.new(
-        ['df', '-P'],
-        Gio.SubprocessFlags.STDOUT_PIPE
-      );
-      proc.communicate_utf8_async(null, null).then(([stdout]) => {
-        // Try to process the output even if the exit status != 0
-        if (stdout) {
-          const output = stdout as unknown as string;
-          const lines = output.split('\n');
-          for (const line of lines) {
-            const m = line.match(RE_DF_IS_DISK);
-            if (m) {
-              const details = m[2].match(RE_DF_DISK_USAGE);
-              if (details) {
-                const dev = m[1];
-                const cap = parseInt(details[1]) * 1024;
-                const used = parseInt(details[2]) * 1024;
-                const mount = details[5];
-                let fileSystem = new FSUsage(dev, cap, used, mount);
-                if (fileSystems.has(dev)) {
-                  const old = fileSystems.get(dev);
-                  if (old && old.mount.length < mount.length) {
-                    // Only report one mount per device; use the shortest file path
-                    fileSystem = old;
-                  }
-                }
-                fileSystems.set(dev, fileSystem);
-              }
-            }
-          }
-          resolve(Array.from(fileSystems.values()));
-          return;
-        } else {
-          console.warn('[TopHat] Could not run df -P: ');
-          reject('Could not run df -P');
-          return;
-        }
-      });
-    } catch (e) {
-      console.warn('[TopHat] Could not run df -P: ' + e);
-      reject('Could not run df -P');
-      return;
+export function parseDfJson(output: string): FSUsage[] {
+  const fileSystems = new Map<string, FSUsage>();
+  if (!output) {
+    return [];
+  }
+  const parsed = JSON.parse(output) as {
+    'storage-system-information'?: {
+      filesystem?: Array<{
+        name?: string;
+        'total-blocks'?: number;
+        'used-blocks'?: number;
+        'mounted-on'?: string;
+      }>;
+    };
+  };
+  const entries = parsed?.['storage-system-information']?.filesystem;
+  if (!Array.isArray(entries)) {
+    return [];
+  }
+  for (const entry of entries) {
+    const dev = entry.name;
+    const mount = entry['mounted-on'];
+    if (!dev || !mount) {
+      continue;
     }
-  });
+    const cap = Number(entry['total-blocks'] ?? 0) * 1024;
+    const used = Number(entry['used-blocks'] ?? 0) * 1024;
+    if (cap <= 0) {
+      continue;
+    }
+    let fileSystem = new FSUsage(dev, cap, used, mount);
+    if (fileSystems.has(dev)) {
+      const old = fileSystems.get(dev);
+      if (old && old.mount.length < mount.length) {
+        // Only report one mount per device; use the shortest file path
+        fileSystem = old;
+      }
+    }
+    fileSystems.set(dev, fileSystem);
+  }
+  return Array.from(fileSystems.values());
+}
+
+export async function readFileSystems(): Promise<FSUsage[]> {
+  try {
+    const output = await execCommand([
+      'df',
+      '-k',
+      '-t',
+      'nodevfs,fdescfs,procfs,linprocfs,linsysfs,nullfs,tmpfs',
+      '--libxo',
+      'json',
+    ]);
+    return parseDfJson(output);
+  } catch (e) {
+    console.warn('[TopHat] Could not run df: ' + e);
+    throw e;
+  }
 }

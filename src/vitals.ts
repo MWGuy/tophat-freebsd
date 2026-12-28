@@ -1,16 +1,19 @@
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
-import NM from 'gi://NM';
 
 import { gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import { File } from './file.js';
 import { NumTopProcs } from './monitor.js';
-import { FSUsage, ONE_GB_IN_B, readFileSystems } from './helpers.js';
-
-Gio._promisify(Gio.File.prototype, 'enumerate_children_async');
-Gio._promisify(Gio.FileEnumerator.prototype, 'next_files_async');
+import {
+  execCommand,
+  FSUsage,
+  isIgnoredNetInterface,
+  ONE_GB_IN_B,
+  readFileSystems,
+  readNetInterfaces,
+  sysctlRead,
+} from './helpers.js';
 
 const SummaryIntervalDefault = 2.5; // in seconds
 const DetailsInterval = 5; // in seconds
@@ -20,16 +23,9 @@ export const MaxHistoryLen = 50;
 
 const MillisecondsPerSecond = 1000;
 const SECTOR_SIZE = 512; // in bytes
-const RE_MEM_INFO = /:\s+(\d+)/;
-const RE_NET_DEV = /^\s*(\w+):/;
-const RE_NET_ACTIVITY =
-  /:\s*(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\d+)/;
-const RE_DISK_STATS =
-  /^\s*\d+\s+\d+\s+(\w+)\s+\d+\s+\d+\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(\d+)/;
-const RE_NVME_DEV = /^nvme\d+n\d+$/;
-const RE_BLOCK_DEV = /^[^\d]+$/;
-const RE_CMD = /\/*[^\s]*\/([^\s]*)/;
-const RE_LAUNCHER = /[^\s]*(python\d*|gjs)\b[^/]*(\/.*)$/;
+const RE_BOOTTIME_SEC = /sec\s*=\s*(\d+)/;
+const RE_SWAPINFO = /^\s*(\S+)\s+(\d+)\s+(\d+)\s+(\d+)/;
+const RE_PS_LINE = /^\s*(\d+)\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/;
 
 export interface IActivity {
   val(): number;
@@ -319,9 +315,9 @@ export const Vitals = GObject.registerClass(
     private fsMount;
     private fsToHide;
     private settingSignals;
-    private nm: NM.Client | null;
     private detailsInterval = DetailsIntervalBackground;
     private detailsNeededCtr = 0;
+    private procsTimestamp = 0;
 
     constructor(model: CpuModel, gsettings: Gio.Settings) {
       super();
@@ -330,7 +326,6 @@ export const Vitals = GObject.registerClass(
       this.cpuState = new CpuState(model.cores, model.tempMonitors.size);
       this.memInfo = new MemInfo();
       this.netState = new NetDevState();
-      this.nm = null;
 
       for (let i = 0; i < this.cpuUsageHistory.length; i++) {
         this.cpuUsageHistory[i] = new CpuUsage(model.cores);
@@ -444,21 +439,6 @@ export const Vitals = GObject.registerClass(
       this.settingSignals.push(id);
 
       this.netDevs = new Array<string>();
-      NM.Client.new_async(null, (obj, result) => {
-        if (!obj) {
-          console.error('[TopHat] obj is null');
-          return;
-        }
-        this.nm = NM.Client.new_finish(result);
-        if (!this.nm) {
-          console.error('[TopHat] client is null');
-          return;
-        }
-        this.nm.connect('notify::devices', (nm: NM.Client) => {
-          this.updateNetDevices(nm);
-        });
-        this.updateNetDevices(this.nm);
-      });
     }
 
     public start(): void {
@@ -530,7 +510,6 @@ export const Vitals = GObject.registerClass(
         promises.push(this.loadUptime());
         promises.push(this.loadTemps());
         promises.push(this.loadFreqs());
-        promises.push(this.loadStatDetails());
       }
       Promise.allSettled(promises).then(async () => {
         if (this.showCpu || this.showMem || this.showDisk || this.showFS) {
@@ -587,49 +566,54 @@ export const Vitals = GObject.registerClass(
     }
 
     private loadUptime(): Promise<void> {
-      return new Promise<void>((resolve, reject) => {
-        const f = new File('/proc/uptime');
-        f.read()
-          .then((line) => {
-            this.uptime = parseInt(line.substring(0, line.indexOf(' ')));
-            // console.log(`[TopHat] uptime = ${this.uptime}`);
-            resolve();
-          })
-          .catch((e) => {
-            console.warn(`[TopHat] error in loadUptime(): ${e}`);
-            reject(e);
-          });
-      });
+      return sysctlRead(['kern.boottime'])
+        .then((values) => {
+          const boottime = values.get('kern.boottime') || '';
+          const m = boottime.match(RE_BOOTTIME_SEC);
+          if (m) {
+            const bootSec = parseInt(m[1]);
+            const nowSec = Math.floor(Date.now() / 1000);
+            this.uptime = Math.max(0, nowSec - bootSec);
+          }
+        })
+        .catch((e) => {
+          console.warn(`[TopHat] error in loadUptime(): ${e}`);
+          throw e;
+        });
     }
 
     private loadStat() {
-      const f = new File('/proc/stat');
-      f.read()
-        .then((contents) => {
-          const lines = contents.split('\n');
+      sysctlRead(['kern.cp_time', 'kern.cp_times'])
+        .then((values) => {
           const usage = new CpuUsage(this.cpuModel.cores);
-          lines.forEach((line: string) => {
-            if (line.startsWith('cpu')) {
-              const re = /^cpu(\d*)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/;
-              const m = line.match(re);
-              if (m && !m[1]) {
-                // These are aggregate CPU statistics
+          const cpTime = values.get('kern.cp_time');
+          if (cpTime) {
+            const fields = cpTime.split(/\s+/).map((v) => parseInt(v));
+            if (fields.length >= 5) {
+              // FreeBSD cp_time order: user, nice, sys, intr, idle
+              const usedTime = fields[0] + fields[1] + fields[2] + fields[3];
+              const idleTime = fields[4];
+              this.cpuState.update(usedTime, idleTime);
+              usage.aggregate = this.cpuState.usage();
+            }
+          }
+          const cpTimes = values.get('kern.cp_times');
+          if (cpTimes) {
+            const fields = cpTimes.split(/\s+/).map((v) => parseInt(v));
+            for (let core = 0; core < this.cpuModel.cores; core++) {
+              const offset = core * 5;
+              if (offset + 4 < fields.length) {
                 const usedTime =
-                  parseInt(m[2]) + parseInt(m[3]) + parseInt(m[4]);
-                const idleTime = parseInt(m[5]);
-                this.cpuState.update(usedTime, idleTime);
-                usage.aggregate = this.cpuState.usage();
-              } else if (m) {
-                // These are per-core statistics
-                const core = parseInt(m[1]);
-                const usedTime =
-                  parseInt(m[2]) + parseInt(m[3]) + parseInt(m[4]);
-                const idleTime = parseInt(m[5]);
+                  fields[offset] +
+                  fields[offset + 1] +
+                  fields[offset + 2] +
+                  fields[offset + 3];
+                const idleTime = fields[offset + 4];
                 this.cpuState.updateCore(core, usedTime, idleTime);
                 usage.core[core] = this.cpuState.coreUsage(core);
               }
             }
-          });
+          }
           if (this.cpuUsageHistory.unshift(usage) > MaxHistoryLen) {
             this.cpuUsageHistory.pop();
           }
@@ -641,52 +625,65 @@ export const Vitals = GObject.registerClass(
         });
     }
 
-    private loadStatDetails(): Promise<void> {
-      return new Promise<void>((resolve, reject) => {
-        const f = new File('/proc/stat');
-        f.read()
-          .then((contents) => {
-            const lines = contents.split('\n');
+    private loadMeminfo() {
+      const memPromise = sysctlRead([
+        'hw.physmem',
+        'hw.pagesize',
+        'vm.stats.vm.v_free_count',
+        'vm.stats.vm.v_inactive_count',
+        'vm.stats.vm.v_laundry_count',
+        'vm.stats.vm.v_cache_count',
+      ]);
+      const swapPromise = execCommand(['swapinfo', '-k']).catch(() => '');
+
+      Promise.all([memPromise, swapPromise])
+        .then(([values, swapOutput]) => {
+          const physmem = parseInt(values.get('hw.physmem') || '0');
+          const pageSize = parseInt(values.get('hw.pagesize') || '4096');
+          const freePages = parseInt(
+            values.get('vm.stats.vm.v_free_count') || '0'
+          );
+          const inactivePages = parseInt(
+            values.get('vm.stats.vm.v_inactive_count') || '0'
+          );
+          const laundryPages = parseInt(
+            values.get('vm.stats.vm.v_laundry_count') || '0'
+          );
+          const cachePages = parseInt(
+            values.get('vm.stats.vm.v_cache_count') || '0'
+          );
+          const availableBytes = Math.min(
+            physmem,
+            (freePages + inactivePages + laundryPages + cachePages) * pageSize
+          );
+
+          this.memInfo.total = physmem / 1024;
+          this.memInfo.available = availableBytes / 1024;
+
+          let swapTotal = 0;
+          let swapAvailable = 0;
+          if (swapOutput) {
+            const lines = swapOutput.split('\n');
             for (const line of lines) {
-              if (line.startsWith('cpu')) {
-                const re = /^cpu(\d*)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/;
-                const m = line.match(re);
-                if (m && !m[1]) {
-                  // These are aggregate CPU statistics
-                  const usedTime =
-                    parseInt(m[2]) + parseInt(m[3]) + parseInt(m[4]);
-                  const idleTime = parseInt(m[5]);
-                  this.cpuState.updateDetails(usedTime + idleTime);
-                  break;
-                }
+              const trimmed = line.trim();
+              if (
+                !trimmed ||
+                trimmed.startsWith('Device') ||
+                trimmed.startsWith('Total')
+              ) {
+                continue;
+              }
+              const m = trimmed.match(RE_SWAPINFO);
+              if (m) {
+                swapTotal += parseInt(m[2]);
+                swapAvailable += parseInt(m[4]);
               }
             }
-            resolve();
-          })
-          .catch((e) => {
-            console.warn(`[TopHat] error in loadStatDetails(): ${e}`);
-            reject(e);
-          });
-      });
-    }
+          }
+          this.memInfo.swapTotal = swapTotal;
+          this.memInfo.swapAvailable = swapAvailable;
 
-    private loadMeminfo() {
-      const f = new File('/proc/meminfo');
-      f.read()
-        .then((contents) => {
-          const lines = contents.split('\n');
           const usage = new MemUsage();
-          lines.forEach((line: string) => {
-            if (line.startsWith('MemTotal:')) {
-              this.memInfo.total = readKb(line);
-            } else if (line.startsWith('MemAvailable:')) {
-              this.memInfo.available = readKb(line);
-            } else if (line.startsWith('SwapTotal:')) {
-              this.memInfo.swapTotal = readKb(line);
-            } else if (line.startsWith('SwapFree:')) {
-              this.memInfo.swapAvailable = readKb(line);
-            }
-          });
           usage.usedMem = this.memInfo.usedMem();
           usage.usedSwap = this.memInfo.usedSwap();
           if (this.memUsageHistory.unshift(usage) > MaxHistoryLen) {
@@ -706,29 +703,28 @@ export const Vitals = GObject.registerClass(
     }
 
     private loadNetDev() {
-      const f = new File('/proc/net/dev');
-      f.read()
-        .then((contents) => {
-          const lines = contents.split('\n');
+      readNetInterfaces()
+        .then((interfaces) => {
+          const activeDevs = new Set<string>();
           let bytesRecv = 0;
           let bytesSent = 0;
 
-          lines.forEach((line) => {
-            let m = line.match(RE_NET_DEV);
-            if (m) {
-              const dev = m[1];
-              if (
-                (this.netDev && this.netDev === dev) ||
-                (!this.netDev && this.netDevs.indexOf(dev) >= 0)
-              ) {
-                m = line.match(RE_NET_ACTIVITY);
-                if (m) {
-                  bytesRecv += parseInt(m[1]);
-                  bytesSent += parseInt(m[2]);
-                }
-              }
+          for (const iface of interfaces) {
+            if (!isIgnoredNetInterface(iface.name)) {
+              activeDevs.add(iface.name);
             }
-          });
+          }
+          this.netDevs = Array.from(activeDevs);
+
+          for (const iface of interfaces) {
+            if (
+              (this.netDev && this.netDev === iface.name) ||
+              (!this.netDev && activeDevs.has(iface.name))
+            ) {
+              bytesRecv += iface.bytesRecv;
+              bytesSent += iface.bytesSent;
+            }
+          }
           this.netState.update(bytesRecv, bytesSent);
           this.net_recv_total = bytesRecv;
           this.net_sent_total = bytesSent;
@@ -748,35 +744,49 @@ export const Vitals = GObject.registerClass(
     }
 
     private loadDiskstats() {
-      const f = new File('/proc/diskstats');
-      f.read()
+      execCommand(['iostat', '-x', '-I', '-d'])
         .then((contents) => {
           const lines = contents.split('\n');
+          let devIdx = -1;
+          let krIdx = -1;
+          let kwIdx = -1;
           let bytesRead = 0;
           let bytesWritten = 0;
 
-          lines.forEach((line) => {
-            const m = line.match(RE_DISK_STATS);
-            if (m) {
-              const dev = m[1];
-              if (dev.startsWith('loop')) {
-                return;
-              }
-              if (dev.startsWith('nvme')) {
-                const dm = dev.match(RE_NVME_DEV);
-                if (dm) {
-                  bytesRead += parseInt(m[2]) * SECTOR_SIZE;
-                  bytesWritten += parseInt(m[3]) * SECTOR_SIZE;
-                }
-              } else {
-                const dm = dev.match(RE_BLOCK_DEV);
-                if (dm) {
-                  bytesRead += parseInt(m[2]) * SECTOR_SIZE;
-                  bytesWritten += parseInt(m[3]) * SECTOR_SIZE;
-                }
-              }
+          for (const line of lines) {
+            const cols = line.trim().split(/\s+/);
+            if (cols.length < 3) {
+              continue;
             }
-          });
+            if (cols[0] === 'device') {
+              devIdx = 0;
+              krIdx = cols.indexOf('kr/i');
+              kwIdx = cols.indexOf('kw/i');
+              if (krIdx < 0) {
+                krIdx = cols.indexOf('kr/s');
+              }
+              if (kwIdx < 0) {
+                kwIdx = cols.indexOf('kw/s');
+              }
+              continue;
+            }
+            if (devIdx < 0 || krIdx < 0 || kwIdx < 0) {
+              continue;
+            }
+            if (cols.length <= Math.max(krIdx, kwIdx)) {
+              continue;
+            }
+            const dev = cols[devIdx];
+            if (dev.startsWith('cd') || dev.startsWith('pass')) {
+              continue;
+            }
+            const kr = parseFloat(cols[krIdx]);
+            const kw = parseFloat(cols[kwIdx]);
+            if (!Number.isNaN(kr) && !Number.isNaN(kw)) {
+              bytesRead += Math.round(kr * 1024);
+              bytesWritten += Math.round(kw * 1024);
+            }
+          }
           this.diskState.update(bytesRead, bytesWritten);
           const diskActivity = new DiskActivity();
           diskActivity.bytesRead = this.diskState.readActivity();
@@ -791,165 +801,129 @@ export const Vitals = GObject.registerClass(
           this.disk_history = this.hashDiskHistory();
         })
         .catch((e) => {
-          console.warn(`[TopHat] error in loadDiskStats(): ${e}`);
+          console.warn(`[TopHat] error in loadDiskstats(): ${e}`);
         });
     }
 
     private loadTemps(): Promise<void> {
-      return new Promise<void>((resolve, reject) => {
-        if (this.cpuModel.tempMonitors.size === 0) {
-          resolve();
-          return;
-        }
-        this.cpuModel.tempMonitors.forEach((file, i) => {
-          const f = new File(file);
-          f.read()
-            .then((contents) => {
-              this.cpuState.temps[i] = parseInt(contents);
+      if (this.cpuModel.tempMonitors.size === 0) {
+        return Promise.resolve();
+      }
+      const keys = Array.from(this.cpuModel.tempMonitors.values());
+      return sysctlRead(keys)
+        .then((values) => {
+          this.cpuModel.tempMonitors.forEach((key, i) => {
+            const raw = values.get(key);
+            if (!raw) {
+              return;
+            }
+            const tempC = parseFloat(raw);
+            if (!Number.isNaN(tempC)) {
+              this.cpuState.temps[i] = Math.round(tempC * 1000);
               if (i === 0) {
-                this.cpu_temp = Math.round(this.cpuState.temps[i] / 1000);
+                this.cpu_temp = Math.round(tempC);
               }
-              resolve();
-            })
-            .catch((e) => {
-              console.warn(`[TopHat] error in loadTemp(): ${e}`);
-              reject(e);
-            });
+            }
+          });
+        })
+        .catch((e) => {
+          console.warn(`[TopHat] error in loadTemps(): ${e}`);
+          throw e;
         });
-      });
     }
 
     private loadFreqs(): Promise<void> {
-      return new Promise<void>((resolve, reject) => {
-        const f = new File('/proc/cpuinfo');
-        f.read()
-          .then((contents) => {
-            const blocks = contents.split('\n\n');
-            let freq = 0;
-            for (const block of blocks) {
-              const m = block.match(/cpu MHz\s*:\s*(\d+)/);
-              if (m) {
-                freq += parseInt(m[1]);
-              }
+      const keys = new Array<string>();
+      for (let i = 0; i < this.cpuModel.cores; i++) {
+        keys.push(`dev.cpu.${i}.freq`);
+      }
+      return sysctlRead(keys)
+        .then((values) => {
+          let totalMhz = 0;
+          let count = 0;
+          for (const key of keys) {
+            const raw = values.get(key);
+            if (!raw) {
+              continue;
             }
-            this.cpu_freq = Math.round(freq / this.cpuModel.cores / 100) / 10;
-            resolve();
-          })
-          .catch((e) => {
-            console.warn(`[TopHat] error in loadFreqs(): ${e}`);
-            reject(e);
-          });
-      });
+            const mhz = parseFloat(raw);
+            if (!Number.isNaN(mhz) && mhz > 0) {
+              totalMhz += mhz;
+              count++;
+            }
+          }
+          if (count > 0) {
+            this.cpu_freq = Math.round(totalMhz / count / 100) / 10;
+          }
+        })
+        .catch((e) => {
+          console.warn(`[TopHat] error in loadFreqs(): ${e}`);
+          throw e;
+        });
     }
 
     private async loadProcessList() {
-      // This method needs to ensure it doesn't overwhelm the OS
       const curProcs = new Map<string, Process>();
-      const directory = Gio.File.new_for_path('/proc/');
-      try {
-        // console.time('ls procfs');
-        const iter = await directory
-          .enumerate_children_async(
-            Gio.FILE_ATTRIBUTE_STANDARD_NAME,
-            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
-            GLib.PRIORITY_LOW,
-            null
-          )
-          .catch((e) => {
-            console.error(
-              `Error enumerating children in loadProcessList(): ${e}`
-            );
-          });
+      const now = Date.now();
+      const elapsedSec =
+        this.procsTimestamp > 0
+          ? Math.max(0.5, (now - this.procsTimestamp) / 1000)
+          : DetailsInterval;
+      this.procsTimestamp = now;
 
-        const psFiles = [];
-        while (iter) {
-          const fileInfos = await iter
-            .next_files_async(10, GLib.PRIORITY_LOW, null)
-            .catch((e) => {
-              console.error(
-                `Error calling next_files_async() in loadProcessList(): ${e}`
-              );
-            });
-          if (!fileInfos || fileInfos.length === 0) {
-            break;
+      try {
+        const output = await execCommand([
+          'ps',
+          '-axww',
+          '-o',
+          'pid=',
+          '-o',
+          'pcpu=',
+          '-o',
+          'rss=',
+          '-o',
+          'inblk=',
+          '-o',
+          'oublk=',
+          '-o',
+          'comm=',
+        ]);
+        const lines = output.split('\n');
+        for (const line of lines) {
+          const m = line.match(RE_PS_LINE);
+          if (!m) {
+            continue;
           }
-          for (const fileInfo of fileInfos) {
-            const name = fileInfo.get_name();
-            if (
-              name[0] == '0' ||
-              name[0] == '1' ||
-              name[0] == '2' ||
-              name[0] == '3' ||
-              name[0] == '4' ||
-              name[0] == '5' ||
-              name[0] == '6' ||
-              name[0] == '7' ||
-              name[0] == '8' ||
-              name[0] == '9'
-            ) {
-              psFiles.push(name);
-            }
+          const pid = m[1];
+          const pcpu = parseFloat(m[2]);
+          const rssKb = parseInt(m[3]);
+          const inblk = parseInt(m[4]);
+          const oublk = parseInt(m[5]);
+          const comm = m[6].trim();
+
+          let p = this.procs.get(pid);
+          if (!p) {
+            p = new Process();
+            p.id = pid;
           }
+          p.cmd = comm;
+          p.cmdLoaded = true;
+          p.cpuRatio = Number.isNaN(pcpu) ? 0 : pcpu / 100 / this.cpuModel.cores;
+          p.pss = Number.isNaN(rssKb) ? 0 : rssKb * 1024;
+          p.updateIo(
+            Number.isNaN(inblk) ? 0 : inblk * SECTOR_SIZE,
+            Number.isNaN(oublk) ? 0 : oublk * SECTOR_SIZE,
+            elapsedSec
+          );
+          curProcs.set(pid, p);
         }
-        // console.timeEnd('ls procfs');
-        // console.time('reading process details');
-        let promises = [];
-        let i = 0;
-        for (const name of psFiles) {
-          promises.push(this.readProcFiles(name, curProcs));
-          if (i >= 5) {
-            await Promise.allSettled(promises);
-            // sleep for 1 ms
-            await new Promise((r) => setTimeout(r, 1));
-            promises = [];
-            i = 0;
-          } else {
-            i++;
-          }
-        }
-        await Promise.allSettled(promises);
         this.procs = curProcs;
-        // console.timeEnd('reading process details');
-        // console.time('hashing procs');
         this.cpu_top_procs = this.hashTopCpuProcs();
         this.mem_top_procs = this.hashTopMemProcs();
         this.disk_top_procs = this.hashTopDiskProcs();
-        // console.timeEnd('hashing procs');
       } catch (e) {
         console.error(`[TopHat] Error in loadProcessList(): ${e}`);
       }
-    }
-
-    private async readProcFiles(
-      name: string,
-      curProcs: Map<string, Process>
-    ): Promise<void> {
-      return new Promise<void>((resolve) => {
-        this.loadProcessStat(name)
-          .then((p) => {
-            // console.log('loadProcessStat()');
-            curProcs.set(p.id, p);
-            p.setTotalTime(
-              this.cpuState.totalTimeDetails -
-                this.cpuState.totalTimeDetailsPrev
-            );
-            const actions = [];
-            actions.push(this.loadCmdForProcess(p));
-            if (this.showMem) {
-              actions.push(this.loadSmapsRollupForProcess(p));
-            }
-            if (this.showDisk || this.showFS) {
-              actions.push(this.loadIoForProcess(p));
-            }
-            Promise.allSettled(actions).then(() => {
-              resolve();
-            });
-          })
-          .catch(() => {
-            // We expect to be unable to read many of these
-            resolve();
-          });
-      });
     }
 
     private hashTopCpuProcs() {
@@ -988,114 +962,38 @@ export const Vitals = GObject.registerClass(
       return cs.get_string();
     }
 
-    private async loadProcessStat(name: string): Promise<Process> {
-      return new Promise<Process>((resolve, reject) => {
-        const f = new File('/proc/' + name + '/stat');
-        f.read()
-          .then((contents) => {
-            let p = this.procs.get(name);
-            if (p === undefined) {
-              p = new Process();
-            }
-            p.id = name;
-            p.parseStat(contents);
-            resolve(p);
-          })
-          .catch((e) => {
-            // We expect to be unable to read many of these
-            reject(e);
-          });
-      });
-    }
-
-    private async loadSmapsRollupForProcess(p: Process): Promise<void> {
-      return new Promise<void>((resolve) => {
-        const f = new File('/proc/' + p.id + '/smaps_rollup');
-        f.read()
-          .then((contents) => {
-            p.parseSmapsRollup(contents);
-            resolve();
-          })
-          .catch(() => {
-            // We expect to be unable to read many of these
-            resolve();
-          });
-      });
-    }
-
-    private async loadIoForProcess(p: Process): Promise<void> {
-      return new Promise<void>((resolve) => {
-        const f = new File('/proc/' + p.id + '/io');
-        f.read()
-          .then((contents) => {
-            p.parseIo(contents);
-            resolve();
-          })
-          .catch(() => {
-            // We expect to be unable to read many of these
-            resolve();
-          });
-      });
-    }
-
-    private loadCmdForProcess(p: Process): Promise<void> {
-      return new Promise<void>((resolve) => {
-        if (p.cmdLoaded) {
-          resolve();
-          return;
-        }
-        const f = new File('/proc/' + p.id + '/cmdline');
-        f.read()
-          .then((contents) => {
-            p.parseCmd(contents);
-            resolve();
-          })
-          .catch(() => {
-            // We expect to be unable to read many of these
-            resolve();
-          });
-      });
-    }
-
     private loadFS(): void {
       // console.time('loadFS()');
-      readFileSystems().then((fileSystems) => {
-        this.filesystems = fileSystems.filter(
-          (fs) => !this.fsToHide.includes(fs.mount)
-        );
-        if (!this.fsMount) {
-          // Default to /home if it exists, / otherwise
-          this.fsMount = '/';
-          let hasHome = false;
-          for (const v of this.filesystems) {
-            if (v.mount === '/home') {
-              hasHome = true;
+      readFileSystems()
+        .then((fileSystems) => {
+          this.filesystems = fileSystems.filter(
+            (fs) => !this.fsToHide.includes(fs.mount)
+          );
+          if (!this.fsMount) {
+            // Default to /home if it exists, / otherwise
+            this.fsMount = '/';
+            let hasHome = false;
+            for (const v of this.filesystems) {
+              if (v.mount === '/home') {
+                hasHome = true;
+              }
+            }
+            if (hasHome) {
+              this.fsMount = '/home';
+            }
+            this.gsettings.set_string('mount-to-monitor', this.fsMount);
+          }
+          for (const fs of this.filesystems) {
+            if (this.fsMount === fs.mount) {
+              this.fs_usage = fs.usage();
             }
           }
-          if (hasHome) {
-            this.fsMount = '/home';
-          }
-          this.gsettings.set_string('mount-to-monitor', this.fsMount);
-        }
-        for (const fs of this.filesystems) {
-          if (this.fsMount === fs.mount) {
-            this.fs_usage = fs.usage();
-          }
-        }
-        this.fs_list = this.hashFilesystems();
-        // console.timeEnd('loadFS()');
-      });
-    }
-
-    private updateNetDevices(client: NM.Client) {
-      const devices = client.get_devices();
-      this.netDevs = new Array<string>();
-      for (const d of devices) {
-        const dt = d.get_device_type();
-        if (dt !== NM.DeviceType.BRIDGE && dt !== NM.DeviceType.LOOPBACK) {
-          this.netDevs.push(d.get_iface());
-        }
-      }
+          this.fs_list = this.hashFilesystems();
+          // console.timeEnd('loadFS()');
+        })
+        .catch((e) => {
+          console.warn(`[TopHat] error in loadFS(): ${e}`);
+        });
     }
 
     public getTopCpuProcs(n: number) {
@@ -2024,27 +1922,20 @@ class DiskActivity implements IActivity {
 
 class Process {
   public id = '';
-  private iterationCpu = 0; // Number of times we've loaded CPU activity for this process
-  private iterationIo = 0; // Number of times we've loaded IO activity for this process
   public cmd = '';
   public cmdLoaded = false;
-  private utime = 0;
-  private stime = 0;
   public pss = 0;
-  public cpu = 0;
-  public cpuPrev = 0;
-  public cpuTotal = 0;
-  public diskRead = 0;
-  public diskWrite = 0;
-  public diskReadPrev = 0;
-  public diskWritePrev = 0;
+  public cpuRatio = 0;
+  public diskRead = -1;
+  public diskWrite = -1;
+  public diskReadPrev = -1;
+  public diskWritePrev = -1;
+  public diskReadRate = 0;
+  public diskWriteRate = 0;
   public count = 1;
 
   public cpuUsage(): number {
-    // if (this.cpuPrev < 0) {
-    // return 0;
-    // }
-    return (this.cpu - this.cpuPrev) / this.cpuTotal;
+    return this.cpuRatio;
   }
 
   public memUsage(): number {
@@ -2052,99 +1943,43 @@ class Process {
   }
 
   public diskReads(): number {
-    // if (this.diskReadPrev < 0) {
-    //   return 0;
-    // }
-    return (this.diskRead - this.diskReadPrev) / DetailsInterval;
+    return this.diskReadRate;
   }
 
   public diskWrites(): number {
-    // if (this.diskWritePrev < 0) {
-    //   return 0;
-    // }
-    return (this.diskWrite - this.diskWritePrev) / DetailsInterval;
+    return this.diskWriteRate;
   }
 
-  public setTotalTime(t: number) {
-    this.cpuTotal = t;
-  }
-
-  public parseStat(stat: string) {
-    const open = stat.indexOf('(');
-    const close = stat.indexOf(')');
-    if (!this.cmd && open > 0 && close > 0) {
-      this.cmd = stat.substring(open + 1, close);
+  public updateIo(readBytes: number, writeBytes: number, elapsedSec: number) {
+    this.diskReadPrev = this.diskRead;
+    this.diskWritePrev = this.diskWrite;
+    this.diskRead = readBytes;
+    this.diskWrite = writeBytes;
+    if (this.diskReadPrev >= 0 && elapsedSec > 0) {
+      this.diskReadRate = Math.max(
+        0,
+        (this.diskRead - this.diskReadPrev) / elapsedSec
+      );
+    } else {
+      this.diskReadRate = 0;
     }
-    const fields = stat.substring(close + 2).split(' ');
-    this.utime = parseInt(fields[11]);
-    this.stime = parseInt(fields[12]);
-    this.cpuPrev = this.cpu;
-    this.cpu = this.utime + this.stime;
-  }
-
-  public parseSmapsRollup(content: string) {
-    const lines = content.split('\n');
-    lines.forEach((line) => {
-      if (line.startsWith('Pss:')) {
-        this.pss = readKb(line) * 1024;
-      }
-    });
-  }
-
-  public parseIo(content: string) {
-    const lines = content.split('\n');
-    lines.forEach((line) => {
-      if (line.startsWith('read_bytes:')) {
-        this.diskReadPrev = this.diskRead;
-        this.diskRead = readKb(line);
-      } else if (line.startsWith('write_bytes')) {
-        this.diskWritePrev = this.diskWrite;
-        this.diskWrite = readKb(line);
-      }
-    });
-  }
-
-  public parseCmd(content: string) {
-    if (content) {
-      this.cmd = content;
-      // If this is an absolute cmd path, remove the path
-      if (content[0] === '/' || content[0] === '.') {
-        let m = content.match(RE_CMD);
-        if (m) {
-          const cmd = m[1];
-          m = content.match(RE_LAUNCHER);
-          if (m && m[2]) {
-            this.parseCmd(m[2]);
-          } else {
-            this.cmd = cmd;
-          }
-        }
-      }
-      this.cmdLoaded = true;
+    if (this.diskWritePrev >= 0 && elapsedSec > 0) {
+      this.diskWriteRate = Math.max(
+        0,
+        (this.diskWrite - this.diskWritePrev) / elapsedSec
+      );
+    } else {
+      this.diskWriteRate = 0;
     }
   }
 
   public groupWith(other: Process) {
-    this.utime += other.utime;
-    this.stime += other.stime;
     this.pss += other.pss;
-    this.cpu += other.cpu;
-    this.cpuPrev += other.cpuPrev;
-    this.diskRead += other.diskRead;
-    this.diskReadPrev += other.diskReadPrev;
-    this.diskWrite += other.diskWrite;
-    this.diskWritePrev += other.diskWritePrev;
+    this.cpuRatio += other.cpuRatio;
+    this.diskReadRate += other.diskReadRate;
+    this.diskWriteRate += other.diskWriteRate;
     this.count += other.count;
   }
-}
-
-function readKb(line: string): number {
-  const m = line.match(RE_MEM_INFO);
-  let kb = 0;
-  if (m) {
-    kb = parseInt(m[1]);
-  }
-  return kb;
 }
 
 function refreshRateModifier(settings: Gio.Settings): number {
@@ -2172,13 +2007,9 @@ function groupRelatedProcs(top: Process[]) {
       p = new Process();
       p.cmd = v.cmd;
       p.cmdLoaded = v.cmdLoaded;
-      p.cpu = v.cpu;
-      p.cpuPrev = v.cpuPrev;
-      p.cpuTotal = v.cpuTotal;
-      p.diskRead = v.diskRead;
-      p.diskReadPrev = v.diskReadPrev;
-      p.diskWrite = v.diskWrite;
-      p.diskWritePrev = v.diskWritePrev;
+      p.cpuRatio = v.cpuRatio;
+      p.diskReadRate = v.diskReadRate;
+      p.diskWriteRate = v.diskWriteRate;
       p.pss = v.pss;
     }
     grouped.set(p.cmd, p);
