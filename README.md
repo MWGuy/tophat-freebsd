@@ -1,4 +1,7 @@
-# TopHat
+# TopHat (FreeBSD)
+
+This is a FreeBSD fork of the Linux version of
+[TopHat](https://github.com/fflewddur/tophat).
 
 TopHat aims to be an elegant system resource monitor for the GNOME shell. It
 displays CPU, memory, disk, and network activity in the GNOME top bar.
@@ -81,15 +84,19 @@ ESLint and Prettier extensions to automatically run these tools for you.
 
 ### Useful development commands
 
-To view logs for GNOME Shell:
+To check extension status and errors in GNOME Shell:
 
-    journalctl -f /usr/bin/gnome-shell
+    gdbus call --session --dest org.gnome.Shell.Extensions --object-path /org/gnome/Shell/Extensions --method org.gnome.Shell.Extensions.GetExtensionInfo tophat@fflewddur.github.io
 
-To view logs for extension preferences:
+To inspect system logs on FreeBSD:
 
-    journalctl -f /usr/bin/gjs
+    tail -f /var/log/messages
 
-To simulate heavy system load, use the `stress-ng` tool, e.g.:
+Or run a nested GNOME Shell session to see live console output:
+
+    ./resources/test-session.sh
+
+To simulate heavy system load, use the `stress-ng` tool (`pkg install stress-ng`), e.g.:
 
     stress-ng --timeout 10s --cpu 8
     stress-ng --vm-bytes 80% --vm-populate -t 30 -vm 4
